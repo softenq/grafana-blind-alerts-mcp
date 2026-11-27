@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "grafana-blind-alerts-mcp"
+version = "0.1.0"
+description = "Read-only MCP server that finds silently blind Grafana alert rules (health=ok with zero series) and separates intentional silence from dead metric sources."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Softenq", email = "contact@softenq.com" }
+]
+keywords = ["mcp", "grafana", "prometheus", "loki", "alerting", "observability", "sre"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: System :: Monitoring",
+]
+dependencies = [
+  "mcp>=1.2.0,<2",
+  "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[project.urls]
+Homepage = "https://www.softenq.com/cases/alerting-blind-rules-audit/"
+Repository = "https://github.com/softenq/grafana-blind-alerts-mcp"
+
+[project.scripts]
+grafana-blind-alerts-mcp = "grafana_blind_alerts_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/grafana_blind_alerts_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
