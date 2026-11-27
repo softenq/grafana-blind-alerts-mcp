@@ -326,3 +326,41 @@ def test_evaluate_rule_status_and_is_rule_blind_consistent_contract():
         )
         == "orphaned_or_unverified"
     )
+
+
+def test_bare_metrics_adjacent_to_operators_commas_and_keywords():
+    # Compact PromQL without spaces around operators or commas must still extract metrics.
+    assert {b.metric for b in extract_base_selectors("foo/bar")} == {"foo", "bar"}
+    assert {b.metric for b in extract_base_selectors("foo>0")} == {"foo"}
+    assert {b.metric for b in extract_base_selectors("foo==0")} == {"foo"}
+    assert {b.metric for b in extract_base_selectors("clamp_min(foo,0)")} == {"foo"}
+    assert {
+        b.metric for b in extract_base_selectors('label_replace(foo,"a","$1","b","(.*)")')
+    } == {"foo"}
+    assert {b.metric for b in extract_base_selectors("job:http_requests:rate5m>0")} == {
+        "job:http_requests:rate5m"
+    }
+    # PromQL keywords/aggregators/constants must not become fake metric names.
+    assert {
+        b.metric
+        for b in extract_base_selectors('group (up{job="prometheus"}) OR foo == Inf')
+    } == {"up", "foo"}
+    # Crucially, compact dead_metric>0 or vector(0) at n=1 must NOT silently pass as healthy.
+    assert (
+        evaluate_rule_status(
+            "dead_metric>0 or vector(0)",
+            1,
+            fake_prom,
+            datasource_type="prometheus",
+        )
+        == "orphaned_or_unverified"
+    )
+    assert (
+        is_rule_blind(
+            "dead_metric>0 or vector(0)",
+            1,
+            fake_prom,
+            datasource_type="prometheus",
+        )
+        is True
+    )

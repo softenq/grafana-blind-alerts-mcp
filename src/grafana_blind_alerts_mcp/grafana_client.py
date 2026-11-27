@@ -66,7 +66,8 @@ class GrafanaClient:
             timeout=timeout,
             transport=transport,
         )
-        self._ds_types: dict[str, str] = {}
+        self._ds_types: dict[str, str | None] = {}
+        self._datasources_loaded: bool = False
 
     def close(self) -> None:
         self._client.close()
@@ -108,8 +109,13 @@ class GrafanaClient:
         data = resp.json()
         return data if isinstance(data, list) else []
 
-    def get_datasource_type(self, uid: str, hint_type: str | None = None) -> str:
-        """Resolve a datasource UID to 'prometheus' or 'loki' (cached)."""
+    def get_datasource_type(self, uid: str, hint_type: str | None = None) -> str | None:
+        """Resolve a datasource UID to 'prometheus' or 'loki' (cached), or None if unknown.
+
+        Returning ``None`` when metadata endpoints are forbidden under strict ``Viewer``
+        RBAC lets the classifier fall back to LogQL syntax auto-detection instead of
+        silently misrouting Loki rules to Prometheus.
+        """
         if uid in self._ds_types:
             return self._ds_types[uid]
         if hint_type:
@@ -124,14 +130,16 @@ class GrafanaClient:
             self._ds_types[uid] = "prometheus"
             return "prometheus"
 
-        try:
-            for ds in self.list_datasources():
-                ds_uid = str(ds.get("uid", ""))
-                ds_type = str(ds.get("type", "")).lower()
-                if ds_uid:
-                    self._ds_types[ds_uid] = ds_type
-        except httpx.HTTPError:
-            pass
+        if not self._datasources_loaded:
+            self._datasources_loaded = True
+            try:
+                for ds in self.list_datasources():
+                    ds_uid = str(ds.get("uid", ""))
+                    ds_type = str(ds.get("type", "")).lower()
+                    if ds_uid and ds_type:
+                        self._ds_types[ds_uid] = ds_type
+            except httpx.HTTPError:
+                pass
 
         if uid not in self._ds_types:
             try:
@@ -139,12 +147,13 @@ class GrafanaClient:
                 resp = self._client.get(f"/api/datasources/uid/{uid_enc}")
                 if resp.status_code == 200:
                     ds_type = str(resp.json().get("type", "")).lower()
-                    if ds_type:
-                        self._ds_types[uid] = ds_type
+                    self._ds_types[uid] = ds_type or None
+                else:
+                    self._ds_types[uid] = None
             except (httpx.HTTPError, ValueError):
-                pass
+                self._ds_types[uid] = None
 
-        return self._ds_types.get(uid, "prometheus")
+        return self._ds_types.get(uid)
 
     def prom_query_count(self, datasource_uid: str, expr: str) -> tuple[int | None, str]:
         """Execute an instant PromQL query through Grafana datasource proxy."""

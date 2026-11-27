@@ -279,3 +279,227 @@ def test_datasource_type_falls_back_to_uid_endpoint_on_403():
         transport=httpx.MockTransport(handler),
     ) as client:
         assert client.get_datasource_type("custom-loki") == "loki"
+
+
+def test_stage2_probe_error_fails_closed():
+    """HTTP/PromQL errors during Stage 2 base-series probing must fail closed."""
+    rules = [
+        {
+            "uid": "rule-zero",
+            "title": "Zero Series Rule",
+            "folderUID": "apps",
+            "isPaused": False,
+            "data": [{"datasourceUid": "prom-uid", "model": {"expr": "foo_metric > 10"}}],
+        },
+        {
+            "uid": "rule-masked",
+            "title": "Masked Rule",
+            "folderUID": "apps",
+            "isPaused": False,
+            "data": [
+                {
+                    "datasourceUid": "prom-uid",
+                    "model": {"expr": "bar_metric>0 or vector(0)"},
+                }
+            ],
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/ruler/grafana/api/v1/rules":
+            return httpx.Response(404)
+        if path == "/api/v1/provisioning/alert-rules":
+            return httpx.Response(200, json=rules)
+        if path == "/api/datasources":
+            return httpx.Response(200, json=[{"uid": "prom-uid", "type": "prometheus"}])
+        if path == "/api/datasources/proxy/uid/prom-uid/api/v1/query":
+            q = request.url.params.get("query", "")
+            if q == "foo_metric > 10":
+                return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+            if q == "bar_metric>0 or vector(0)":
+                return httpx.Response(
+                    200, json={"status": "success", "data": {"result": [{"value": [0, "0"]}]}}
+                )
+            # Stage 2 probe fails with 500 -> must NOT be blessed as zero_by_design/healthy.
+            return httpx.Response(500, json={"status": "error", "error": "upstream timeout"})
+        return httpx.Response(404)
+
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        report = run_audit_blind_alert_rules(client)
+        assert report["summary"]["orphaned_or_unverified"] == 2
+        assert report["summary"]["zero_by_design"] == 0
+        assert report["summary"]["healthy"] == 0
+
+
+def test_folder_filter_applied_before_limit():
+    """Folder filtering must happen before applying the rule limit."""
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=_mock_ruler_transport(),
+    ) as client:
+        # In _mock_ruler_transport, 3 Infra rules precede 2 Apps rules.
+        report = run_audit_blind_alert_rules(client, folder="apps", limit=1)
+        assert report["summary"]["orphaned_or_unverified"] == 1
+        assert report["orphaned_or_unverified"][0]["uid"] == "rule-orphan"
+
+
+def test_cross_rule_probe_caching():
+    """Repeated base-series probes across multiple rules share a per-datasource cache."""
+    probe_calls: list[str] = []
+    rules = [
+        {
+            "uid": f"r-{i}",
+            "title": f"Systemd failed {i}",
+            "folderUID": "infra",
+            "isPaused": False,
+            "data": [
+                {
+                    "datasourceUid": "prom-uid",
+                    "model": {
+                        "expr": f'node_systemd_unit_state{{instance="app-01",unit="svc-{i}",state="failed"}} == 1'
+                    },
+                }
+            ],
+        }
+        for i in range(3)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/ruler/grafana/api/v1/rules":
+            return httpx.Response(404)
+        if path == "/api/v1/provisioning/alert-rules":
+            return httpx.Response(200, json=rules)
+        if path == "/api/datasources":
+            return httpx.Response(200, json=[{"uid": "prom-uid", "type": "prometheus"}])
+        if path == "/api/datasources/proxy/uid/prom-uid/api/v1/query":
+            q = request.url.params.get("query", "")
+            if q.startswith("count("):
+                probe_calls.append(q)
+                return httpx.Response(
+                    200, json={"status": "success", "data": {"result": [{"value": [0, "10"]}]}}
+                )
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+        return httpx.Response(404)
+
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        report = run_audit_blind_alert_rules(client)
+        assert report["summary"]["zero_by_design"] == 3
+        assert probe_calls == ['count({__name__="node_systemd_unit_state",instance="app-01"})']
+
+
+def test_classify_lazy_metric_reports_effective_probe():
+    """base_probes in classify_zero_series_rule must match the lazy-metric probe actually used."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/datasources/proxy/uid/prom-uid/api/v1/query":
+            q = request.url.params.get("query", "")
+            if q == 'count({job="ingest"})':
+                return httpx.Response(
+                    200, json={"status": "success", "data": {"result": [{"value": [0, "6"]}]}}
+                )
+            return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+        return httpx.Response(404)
+
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        res = run_classify_zero_series_rule(
+            client,
+            expr='sum(increase(lazy_err_total{job="ingest"}[1h])) > 0',
+            datasource_uid="prom-uid",
+            datasource_type="prometheus",
+            lazy_metrics=("lazy_err_total",),
+        )
+        assert res["classification"] == "zero_by_design"
+        assert res["base_probes"] == {'count({job="ingest"})': 1}
+
+
+def test_strict_viewer_unresolved_loki_uid_autodetects_logql():
+    """If /api/datasources* returns 403 and rule lacks datasource.type, LogQL still routes to Loki."""
+    ds_list_calls = 0
+    loki_calls = 0
+    ruler_payload = {
+        "Logs": [
+            {
+                "name": "logs-group",
+                "rules": [
+                    {
+                        "grafana_alert": {
+                            "uid": "loki-1",
+                            "title": "Nginx Errors",
+                            "namespace_uid": "logs",
+                            "is_paused": False,
+                            "data": [
+                                {
+                                    "datasourceUid": "P8E80F9AEF21F6940",
+                                    "model": {
+                                        "expr": 'sum(count_over_time({host="edge-01",container="nginx"} |= "ERROR" [5m])) > 0'
+                                    },
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "grafana_alert": {
+                            "uid": "loki-2",
+                            "title": "Missing Container",
+                            "namespace_uid": "logs",
+                            "is_paused": False,
+                            "data": [
+                                {
+                                    "datasourceUid": "P8E80F9AEF21F6940",
+                                    "model": {
+                                        "expr": 'sum(count_over_time({host="edge-01",container="gone"} |= "ERROR" [5m])) > 0'
+                                    },
+                                }
+                            ],
+                        }
+                    },
+                ],
+            }
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal ds_list_calls, loki_calls
+        path = request.url.path
+        if path == "/api/ruler/grafana/api/v1/rules":
+            return httpx.Response(200, json=ruler_payload)
+        if path == "/api/datasources":
+            ds_list_calls += 1
+            return httpx.Response(403, json={"message": "Forbidden"})
+        if path.startswith("/api/datasources/uid/"):
+            return httpx.Response(403, json={"message": "Forbidden"})
+        if path == "/api/datasources/proxy/uid/P8E80F9AEF21F6940/loki/api/v1/series":
+            loki_calls += 1
+            m = request.url.params.get("match[]", "")
+            if 'container="nginx"' in m:
+                return httpx.Response(200, json={"status": "success", "data": [{"host": "edge-01"}]})
+            return httpx.Response(200, json={"status": "success", "data": []})
+        return httpx.Response(404, json={"message": f"unexpected {path}"})
+
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        report = run_audit_blind_alert_rules(client)
+        assert report["summary"]["healthy"] == 1
+        assert report["summary"]["orphaned_or_unverified"] == 1
+        assert report["summary"]["errors"] == 0
+        assert report["orphaned_or_unverified"][0]["datasource_type"] == "loki"
+        assert ds_list_calls == 1
+        assert loki_calls == 2

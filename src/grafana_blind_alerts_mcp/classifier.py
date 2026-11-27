@@ -21,9 +21,11 @@ PROMQL_KEYWORDS = frozenset(
         "rate",
         "increase",
         "count",
+        "count_values",
         "avg",
         "min",
         "max",
+        "group",
         "by",
         "without",
         "on",
@@ -34,6 +36,7 @@ PROMQL_KEYWORDS = frozenset(
         "absent_over_time",
         "delta",
         "deriv",
+        "clamp",
         "clamp_min",
         "clamp_max",
         "time",
@@ -47,11 +50,15 @@ PROMQL_KEYWORDS = frozenset(
         "offset",
         "topk",
         "bottomk",
+        "limitk",
+        "limit_ratio",
         "quantile",
         "histogram_quantile",
         "label_replace",
         "label_join",
         "predict_linear",
+        "double_exponential_smoothing",
+        "holt_winters",
         "stddev",
         "stdvar",
         "abs",
@@ -60,7 +67,33 @@ PROMQL_KEYWORDS = frozenset(
         "round",
         "sort",
         "sort_desc",
+        "sort_by_label",
+        "sort_by_label_desc",
         "sgn",
+        "sqrt",
+        "exp",
+        "ln",
+        "log2",
+        "log10",
+        "atan2",
+        "acos",
+        "acosh",
+        "asin",
+        "asinh",
+        "atan",
+        "atanh",
+        "cos",
+        "cosh",
+        "sin",
+        "sinh",
+        "tan",
+        "tanh",
+        "deg",
+        "rad",
+        "pi",
+        "inf",
+        "nan",
+        "info",
         "timestamp",
         "irate",
         "resets",
@@ -71,8 +104,11 @@ PROMQL_KEYWORDS = frozenset(
         "count_over_time",
         "quantile_over_time",
         "stddev_over_time",
+        "stdvar_over_time",
         "last_over_time",
         "present_over_time",
+        "mad_over_time",
+        "ts_over_time",
         "bytes_over_time",
         "bytes_rate",
         "day_of_week",
@@ -85,6 +121,42 @@ PROMQL_KEYWORDS = frozenset(
         "year",
     }
 )
+
+_CASE_INSENSITIVE_KEYWORDS = frozenset(
+    {
+        "and",
+        "or",
+        "unless",
+        "by",
+        "without",
+        "on",
+        "ignoring",
+        "group_left",
+        "group_right",
+        "bool",
+        "offset",
+        "inf",
+        "nan",
+        "sum",
+        "avg",
+        "count",
+        "count_values",
+        "min",
+        "max",
+        "group",
+        "stddev",
+        "stdvar",
+        "topk",
+        "bottomk",
+        "limitk",
+        "limit_ratio",
+        "quantile",
+    }
+)
+
+
+def _is_promql_keyword(token: str) -> bool:
+    return token in PROMQL_KEYWORDS or token.lower() in _CASE_INSENSITIVE_KEYWORDS
 
 ADDRESS_LABELS = frozenset(
     {"job", "instance", "host", "node", "cluster", "namespace", "service", "pod"}
@@ -106,7 +178,7 @@ LOKI_STREAM_LABELS = frozenset(
 
 _METRIC_NAME_RE = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
 _BARE_NAME_RE = re.compile(
-    r"(?<![a-zA-Z0-9_:])([a-zA-Z_:][a-zA-Z0-9_:]*)\s*(?:\{|\[|\s|$|\))"
+    r"(?<![a-zA-Z0-9_:])([a-zA-Z_:][a-zA-Z0-9_:]*)(?![a-zA-Z0-9_:])(?!\s*\()"
 )
 _STRING_LITERAL_PATTERN = r'(?:"(?:\\.|[^"])*"|\'(?:\\.|[^\'])*\'|`[^`]*`)'
 _SINGLE_MATCHER_PATTERN = (
@@ -195,6 +267,23 @@ class BaseSelector:
         inner = ",".join(m.format_promql() for m in parts)
         return f"count({{{inner}}})"
 
+    def effective_probe_query(self, lazy_metrics: Iterable[str] = ()) -> str | None:
+        """Return the exact PromQL probe query used by ``selector_has_series``.
+
+        Returns ``None`` when a lazy metric has no positive address matchers (exempt
+        from probing), or ``""`` when the selector has nothing to probe (fail-closed).
+        """
+        lazy_set = set(lazy_metrics)
+        if self.metric and self.metric in lazy_set:
+            pos_addr = [m for m in self.address_matchers if not m.is_negative]
+            if not pos_addr:
+                return None
+            inner = ",".join(m.format_promql() for m in pos_addr)
+            return f"count({{{inner}}})"
+        if not self.metric and self.name_matcher is None and not self.address_matchers:
+            return ""
+        return self.to_probe_query()
+
 
 def parse_matchers(selector: str) -> list[LabelMatcher]:
     """Extract structured LabelMatcher objects from a brace selector."""
@@ -232,7 +321,7 @@ def extract_loki_selectors(
         if match.lastgroup == "str":
             continue
         if match.lastgroup == "msel":
-            if match.group("mname") not in PROMQL_KEYWORDS:
+            if not _is_promql_keyword(match.group("mname")):
                 continue
             sel = match.group("sel1")
         else:
@@ -281,7 +370,7 @@ def extract_base_selectors(
         if match.lastgroup == "msel":
             name = match.group("mname")
             sel = match.group("sel1")
-            if name in PROMQL_KEYWORDS:
+            if _is_promql_keyword(name):
                 non_selector_parts.append(name + " ")
             else:
                 non_selector_parts.append(" ")
@@ -312,7 +401,7 @@ def extract_base_selectors(
                     part
                     for part in parts
                     if _METRIC_NAME_RE.fullmatch(part)
-                    and part not in PROMQL_KEYWORDS
+                    and not _is_promql_keyword(part)
                     and not part.isdigit()
                 ]
                 if valid and len(valid) == len(parts) and not nm.is_negative:
@@ -326,7 +415,7 @@ def extract_base_selectors(
                             name_matcher=nm,
                         )
                     )
-        elif name and name not in PROMQL_KEYWORDS and not name.isdigit():
+        elif name and not _is_promql_keyword(name) and not name.isdigit():
             results.add(BaseSelector(metric=name, address_matchers=addr))
         elif not name and addr:
             results.add(BaseSelector(metric="", address_matchers=addr))
@@ -336,7 +425,7 @@ def extract_base_selectors(
         " ", _GROUPING_CLAUSE_RE.sub(" ", "".join(non_selector_parts))
     )
     for name in _BARE_NAME_RE.findall(cleaned):
-        if name not in PROMQL_KEYWORDS and not name.isdigit():
+        if not _is_promql_keyword(name) and not name.isdigit():
             results.add(BaseSelector(metric=name, address_matchers=()))
     return results
 
@@ -375,16 +464,12 @@ def selector_has_series(
     lazy_metrics: Iterable[str] = (),
 ) -> bool:
     """Check whether a base selector or target host exists in Prometheus."""
-    lazy_set = set(lazy_metrics)
-    if selector.metric and selector.metric in lazy_set:
-        pos_addr = [m for m in selector.address_matchers if not m.is_negative]
-        if not pos_addr:
-            return True
-        inner = ",".join(m.format_promql() for m in pos_addr)
-        return prom_probe(f"count({{{inner}}})") > 0
-    if not selector.metric and selector.name_matcher is None and not selector.address_matchers:
+    query = selector.effective_probe_query(lazy_metrics)
+    if query is None:
+        return True
+    if not query:
         return False
-    return prom_probe(selector.to_probe_query()) > 0
+    return prom_probe(query) > 0
 
 
 def classify_blind_expression(

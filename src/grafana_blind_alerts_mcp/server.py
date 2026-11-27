@@ -65,13 +65,15 @@ def _make_probes(
     def prom_probe(query: str) -> int:
         if query not in prom_cache:
             count, err = client.prom_query_count(datasource_uid, query)
-            prom_cache[query] = 1 if err else int(count or 0)
+            # Fail-closed: proxy/query errors must never bless a rule as zero_by_design/healthy.
+            prom_cache[query] = 0 if err or count is None else int(count)
         return prom_cache[query]
 
     def loki_probe(selector: str) -> int:
         if selector not in loki_cache:
             count, err = client.loki_series_count(datasource_uid, selector)
-            loki_cache[selector] = 1 if err else int(count or 0)
+            # Fail-closed: Loki series errors must never bless a rule as healthy.
+            loki_cache[selector] = 0 if err or count is None else int(count)
         return loki_cache[selector]
 
     return prom_probe, loki_probe, loki_cache
@@ -116,9 +118,12 @@ def run_audit_blind_alert_rules(
     paused: list[str] = []
     healthy = 0
 
-    for rule in rules[:limit]:
-        if not _matches_folder(rule, folder):
-            continue
+    filtered_rules = [r for r in rules if _matches_folder(r, folder)][:limit]
+    probes_by_ds: dict[
+        str, tuple[Callable[[str], int], Callable[[str], int], dict[str, int]]
+    ] = {}
+
+    for rule in filtered_rules:
         title = str(rule.get("title", ""))
         if rule.get("isPaused"):
             paused.append(title)
@@ -129,9 +134,14 @@ def run_audit_blind_alert_rules(
             continue
 
         ds_type = client.get_datasource_type(ds_uid, hint_type=ds_hint)
-        prom_probe, loki_probe, loki_cache = _make_probes(client, ds_uid)
+        if ds_uid not in probes_by_ds:
+            probes_by_ds[ds_uid] = _make_probes(client, ds_uid)
+        prom_probe, loki_probe, loki_cache = probes_by_ds[ds_uid]
 
-        if is_loki_expr(expr, ds_type):
+        loki_rule = is_loki_expr(expr, ds_type)
+        effective_ds_type = "loki" if loki_rule else (ds_type or "prometheus")
+
+        if loki_rule:
             # For Loki, check stream existence directly via /loki/api/v1/series (24h):
             # a rule with a live stream and 0 error lines is healthy by design, while
             # a missing stream (e.g., dropped label after agent migration) is blind.
@@ -142,6 +152,9 @@ def run_audit_blind_alert_rules(
                 counts: list[int] = []
                 err = ""
                 for sel in sorted(selectors):
+                    if sel in loki_cache:
+                        counts.append(loki_cache[sel])
+                        continue
                     c, e = client.loki_series_count(ds_uid, sel)
                     if e:
                         err = e
@@ -170,7 +183,7 @@ def run_audit_blind_alert_rules(
             count,
             prom_probe,
             loki_probe=loki_probe,
-            datasource_type=ds_type,
+            datasource_type=effective_ds_type,
             lazy_metrics=lazy_metrics,
         )
         if status == "healthy":
@@ -180,7 +193,7 @@ def run_audit_blind_alert_rules(
                 "uid": rule.get("uid"),
                 "title": title,
                 "datasource_uid": ds_uid,
-                "datasource_type": ds_type,
+                "datasource_type": effective_ds_type,
                 "series_count": count,
                 "classification": status,
                 "expr": expr,
@@ -217,28 +230,34 @@ def run_classify_zero_series_rule(
     ds_type = datasource_type or client.get_datasource_type(datasource_uid)
     prom_probe, loki_probe, _ = _make_probes(client, datasource_uid)
 
+    loki_rule = is_loki_expr(expr, ds_type)
+    effective_ds_type = "loki" if loki_rule else (ds_type or "prometheus")
     classification = classify_blind_expression(
         expr,
         prom_probe,
         loki_probe=loki_probe,
-        datasource_type=ds_type,
+        datasource_type=effective_ds_type,
         lazy_metrics=lazy_metrics,
     )
 
-    if is_loki_expr(expr, ds_type):
+    if loki_rule:
         selectors = sorted(extract_loki_selectors(expr, datasource_type="loki"))
         probes = {sel: loki_probe(sel) for sel in selectors}
     else:
         base = sorted(
-            extract_base_selectors(expr, datasource_type=ds_type),
+            extract_base_selectors(expr, datasource_type=effective_ds_type),
             key=lambda b: (b.metric, b.name_matcher is not None, b.address_matchers),
         )
-        probes = {b.to_probe_query(): prom_probe(b.to_probe_query()) for b in base}
+        probes = {}
+        for b in base:
+            probe_q = b.effective_probe_query(lazy_metrics)
+            if probe_q:
+                probes[probe_q] = prom_probe(probe_q)
 
     return {
         "expr": expr,
         "datasource_uid": datasource_uid,
-        "datasource_type": ds_type,
+        "datasource_type": effective_ds_type,
         "classification": classification,
         "base_probes": probes,
     }
