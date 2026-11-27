@@ -10,6 +10,35 @@ from urllib.parse import quote
 import httpx
 
 
+def _normalize_ruler_rules(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten Grafana Ruler API response into uniform alert rule dictionaries."""
+    rules: list[dict[str, Any]] = []
+    for folder_title, groups in payload.items():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            for item in group.get("rules", []):
+                if not isinstance(item, dict):
+                    continue
+                ga = item.get("grafana_alert")
+                if not isinstance(ga, dict):
+                    continue
+                rules.append(
+                    {
+                        "uid": ga.get("uid"),
+                        "title": ga.get("title", ""),
+                        "folderUID": ga.get("namespace_uid") or folder_title,
+                        "folder": folder_title,
+                        "ruleGroup": group.get("name", ""),
+                        "isPaused": bool(ga.get("is_paused", False)),
+                        "data": ga.get("data", []),
+                    }
+                )
+    return rules
+
+
 class GrafanaClient:
     """Strictly read-only client for Grafana alerting and datasource proxy APIs."""
 
@@ -49,11 +78,28 @@ class GrafanaClient:
         self.close()
 
     def list_alert_rules(self) -> list[dict[str, Any]]:
-        """Fetch Grafana-managed alert rules via read-only provisioning endpoint."""
-        resp = self._client.get("/api/v1/provisioning/alert-rules")
+        """Fetch Grafana-managed alert rules using read-only Ruler API first.
+
+        ``GET /api/ruler/grafana/api/v1/rules`` works with the built-in Grafana OSS
+        ``Viewer`` role (``alert.rules:read``). Falls back to
+        ``GET /api/v1/provisioning/alert-rules`` (requires ``alert.provisioning:read``
+        or ``Admin`` in Grafana OSS) only when the Ruler API returns 403 or 404.
+        """
+        resp = self._client.get("/api/ruler/grafana/api/v1/rules")
+        if resp.status_code == 200:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                return _normalize_ruler_rules(payload)
+            return payload if isinstance(payload, list) else []
+
+        if resp.status_code in (403, 404):
+            fallback = self._client.get("/api/v1/provisioning/alert-rules")
+            fallback.raise_for_status()
+            data = fallback.json()
+            return data if isinstance(data, list) else []
+
         resp.raise_for_status()
-        data = resp.json()
-        return data if isinstance(data, list) else []
+        return []
 
     def list_datasources(self) -> list[dict[str, Any]]:
         """Fetch configured datasources to resolve UID -> datasource type."""
@@ -62,16 +108,22 @@ class GrafanaClient:
         data = resp.json()
         return data if isinstance(data, list) else []
 
-    def get_datasource_type(self, uid: str) -> str:
+    def get_datasource_type(self, uid: str, hint_type: str | None = None) -> str:
         """Resolve a datasource UID to 'prometheus' or 'loki' (cached)."""
         if uid in self._ds_types:
             return self._ds_types[uid]
+        if hint_type:
+            normalized = hint_type.strip().lower()
+            if normalized in ("loki", "prometheus"):
+                self._ds_types[uid] = normalized
+                return normalized
         if uid == "loki":
             self._ds_types[uid] = "loki"
             return "loki"
         if uid in ("prometheus", "prom"):
             self._ds_types[uid] = "prometheus"
             return "prometheus"
+
         try:
             for ds in self.list_datasources():
                 ds_uid = str(ds.get("uid", ""))
@@ -80,6 +132,18 @@ class GrafanaClient:
                     self._ds_types[ds_uid] = ds_type
         except httpx.HTTPError:
             pass
+
+        if uid not in self._ds_types:
+            try:
+                uid_enc = quote(uid, safe="")
+                resp = self._client.get(f"/api/datasources/uid/{uid_enc}")
+                if resp.status_code == 200:
+                    ds_type = str(resp.json().get("type", "")).lower()
+                    if ds_type:
+                        self._ds_types[uid] = ds_type
+            except (httpx.HTTPError, ValueError):
+                pass
+
         return self._ds_types.get(uid, "prometheus")
 
     def prom_query_count(self, datasource_uid: str, expr: str) -> tuple[int | None, str]:

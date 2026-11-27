@@ -1,19 +1,21 @@
-"""FastMCP server exposing read-only Grafana blind alert auditing tools."""
+"""FastMCP server and deterministic CLI for read-only Grafana blind alert auditing."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
-from typing import Any
+import sys
+from typing import Any, Callable, Sequence
 
 from mcp.server.fastmcp import FastMCP
 
 from .classifier import (
     classify_blind_expression,
+    evaluate_rule_status,
     extract_base_selectors,
     extract_loki_selectors,
     is_loki_expr,
-    is_rule_blind,
 )
 from .grafana_client import GrafanaClient
 
@@ -27,17 +29,36 @@ def _parse_lazy_metrics() -> tuple[str, ...]:
     return tuple(m.strip() for m in raw.split(",") if m.strip())
 
 
-def _extract_primary_query(rule: dict[str, Any]) -> tuple[str | None, str | None]:
+def _extract_primary_query(
+    rule: dict[str, Any],
+) -> tuple[str | None, str | None, str | None]:
     for item in rule.get("data", []):
         ds_uid = str(item.get("datasourceUid", ""))
         model = item.get("model", {})
         expr = model.get("expr")
         if expr and ds_uid not in ("__expr__", "-100", ""):
-            return str(expr), ds_uid
-    return None, None
+            ds_obj = model.get("datasource")
+            ds_type_hint = (
+                str(ds_obj.get("type", "")).lower()
+                if isinstance(ds_obj, dict) and ds_obj.get("type")
+                else None
+            )
+            return str(expr), ds_uid, ds_type_hint
+    return None, None, None
 
 
-def _make_probes(client: GrafanaClient, datasource_uid: str):
+def _matches_folder(rule: dict[str, Any], folder: str | None) -> bool:
+    if not folder:
+        return True
+    needle = folder.lower()
+    folder_uid = str(rule.get("folderUID", "")).lower()
+    folder_title = str(rule.get("folder", "")).lower()
+    return needle in folder_uid or needle in folder_title
+
+
+def _make_probes(
+    client: GrafanaClient, datasource_uid: str
+) -> tuple[Callable[[str], int], Callable[[str], int], dict[str, int]]:
     prom_cache: dict[str, int] = {}
     loki_cache: dict[str, int] = {}
 
@@ -53,26 +74,25 @@ def _make_probes(client: GrafanaClient, datasource_uid: str):
             loki_cache[selector] = 1 if err else int(count or 0)
         return loki_cache[selector]
 
-    return prom_probe, loki_probe
+    return prom_probe, loki_probe, loki_cache
 
 
 def run_list_alert_rules(
     client: GrafanaClient, folder: str | None = None
 ) -> list[dict[str, Any]]:
-    """Return summarized provisioned Grafana alert rules."""
+    """Return summarized Grafana-managed alert rules."""
     rules = client.list_alert_rules()
     out: list[dict[str, Any]] = []
     for rule in rules:
-        folder_uid = str(rule.get("folderUID", ""))
-        if folder and folder.lower() not in folder_uid.lower():
+        if not _matches_folder(rule, folder):
             continue
-        expr, ds_uid = _extract_primary_query(rule)
-        ds_type = client.get_datasource_type(ds_uid) if ds_uid else None
+        expr, ds_uid, ds_hint = _extract_primary_query(rule)
+        ds_type = client.get_datasource_type(ds_uid, hint_type=ds_hint) if ds_uid else None
         out.append(
             {
                 "uid": rule.get("uid"),
                 "title": rule.get("title"),
-                "folder_uid": folder_uid,
+                "folder_uid": str(rule.get("folderUID", "")),
                 "paused": bool(rule.get("isPaused", False)),
                 "datasource_uid": ds_uid,
                 "datasource_type": ds_type,
@@ -88,7 +108,7 @@ def run_audit_blind_alert_rules(
     limit: int = 200,
     lazy_metrics: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Audit provisioned Grafana alert rules for silent zero-series blindness."""
+    """Audit Grafana alert rules for silent zero-series blindness."""
     rules = client.list_alert_rules()
     orphaned: list[dict[str, Any]] = []
     zero_by_design: list[dict[str, Any]] = []
@@ -97,22 +117,24 @@ def run_audit_blind_alert_rules(
     healthy = 0
 
     for rule in rules[:limit]:
-        title = str(rule.get("title", ""))
-        folder_uid = str(rule.get("folderUID", ""))
-        if folder and folder.lower() not in folder_uid.lower():
+        if not _matches_folder(rule, folder):
             continue
+        title = str(rule.get("title", ""))
         if rule.get("isPaused"):
             paused.append(title)
             continue
 
-        expr, ds_uid = _extract_primary_query(rule)
+        expr, ds_uid, ds_hint = _extract_primary_query(rule)
         if not expr or not ds_uid:
             continue
 
-        ds_type = client.get_datasource_type(ds_uid)
-        prom_probe, loki_probe = _make_probes(client, ds_uid)
+        ds_type = client.get_datasource_type(ds_uid, hint_type=ds_hint)
+        prom_probe, loki_probe, loki_cache = _make_probes(client, ds_uid)
 
         if is_loki_expr(expr, ds_type):
+            # For Loki, check stream existence directly via /loki/api/v1/series (24h):
+            # a rule with a live stream and 0 error lines is healthy by design, while
+            # a missing stream (e.g., dropped label after agent migration) is blind.
             selectors = extract_loki_selectors(expr, datasource_type="loki")
             if not selectors:
                 count, err = 0, ""
@@ -124,7 +146,9 @@ def run_audit_blind_alert_rules(
                     if e:
                         err = e
                         break
-                    counts.append(int(c or 0))
+                    cnt = int(c or 0)
+                    loki_cache[sel] = cnt
+                    counts.append(cnt)
                 count = min(counts) if counts and not err else None
         else:
             count, err = client.prom_query_count(ds_uid, expr)
@@ -141,36 +165,30 @@ def run_audit_blind_alert_rules(
             )
             continue
 
-        if is_rule_blind(
+        status = evaluate_rule_status(
             expr,
             count,
             prom_probe,
             loki_probe=loki_probe,
             datasource_type=ds_type,
             lazy_metrics=lazy_metrics,
-        ):
-            classification = classify_blind_expression(
-                expr,
-                prom_probe,
-                loki_probe=loki_probe,
-                datasource_type=ds_type,
-                lazy_metrics=lazy_metrics,
-            )
+        )
+        if status == "healthy":
+            healthy += 1
+        else:
             entry = {
                 "uid": rule.get("uid"),
                 "title": title,
                 "datasource_uid": ds_uid,
                 "datasource_type": ds_type,
                 "series_count": count,
-                "classification": classification,
+                "classification": status,
                 "expr": expr,
             }
-            if classification == "zero_by_design":
+            if status == "zero_by_design":
                 zero_by_design.append(entry)
             else:
                 orphaned.append(entry)
-        else:
-            healthy += 1
 
     return {
         "summary": {
@@ -197,7 +215,7 @@ def run_classify_zero_series_rule(
 ) -> dict[str, Any]:
     """Classify a single PromQL/LogQL expression by probing underlying series."""
     ds_type = datasource_type or client.get_datasource_type(datasource_uid)
-    prom_probe, loki_probe = _make_probes(client, datasource_uid)
+    prom_probe, loki_probe, _ = _make_probes(client, datasource_uid)
 
     classification = classify_blind_expression(
         expr,
@@ -213,7 +231,7 @@ def run_classify_zero_series_rule(
     else:
         base = sorted(
             extract_base_selectors(expr, datasource_type=ds_type),
-            key=lambda b: (b.metric, b.address_matchers),
+            key=lambda b: (b.metric, b.name_matcher is not None, b.address_matchers),
         )
         probes = {b.to_probe_query(): prom_probe(b.to_probe_query()) for b in base}
 
@@ -230,8 +248,11 @@ def run_classify_zero_series_rule(
 def list_grafana_alert_rules(folder: str | None = None) -> str:
     """List Grafana-managed alert rules with datasource UIDs and primary queries.
 
+    Uses ``/api/ruler/grafana/api/v1/rules`` (works with Grafana OSS ``Viewer`` role),
+    falling back to ``/api/v1/provisioning/alert-rules`` on 403/404.
+
     Args:
-        folder: Optional case-insensitive substring to filter by folderUID.
+        folder: Optional case-insensitive substring to filter by folderUID or folder name.
     """
     with GrafanaClient() as client:
         rules = run_list_alert_rules(client, folder=folder)
@@ -247,7 +268,7 @@ def audit_blind_alert_rules(folder: str | None = None, limit: int = 200) -> str:
     underlying metric or target no longer exists (`orphaned_or_unverified`).
 
     Args:
-        folder: Optional case-insensitive substring to filter by folderUID.
+        folder: Optional case-insensitive substring to filter by folderUID or folder name.
         limit: Maximum number of rules to inspect (default 200).
     """
     with GrafanaClient() as client:
@@ -279,10 +300,62 @@ def classify_zero_series_rule(
     return json.dumps(result, indent=2)
 
 
-def main() -> None:
-    """Run the stdio MCP server."""
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="grafana-blind-alerts-mcp",
+        description="Read-only Grafana blind alert auditor (stdio MCP server or deterministic CLI).",
+    )
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help="Run a one-shot deterministic audit, print JSON to stdout, and exit (no LLM/MCP required).",
+    )
+    parser.add_argument(
+        "--folder",
+        default=None,
+        help="Optional case-insensitive folder UID or title filter (used with --audit).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=200,
+        help="Maximum number of rules to inspect (default: 200, used with --audit).",
+    )
+    parser.add_argument(
+        "--fail-on-orphaned",
+        action="store_true",
+        help="Exit with status 1 if any orphaned_or_unverified rules are found (used with --audit).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None, client: GrafanaClient | None = None) -> int:
+    """Run the stdio MCP server (default) or one-shot CLI audit (``--audit``)."""
+    args = _build_parser().parse_args(list(argv) if argv is not None else None)
+    if args.audit:
+        if client is not None:
+            report = run_audit_blind_alert_rules(
+                client,
+                folder=args.folder,
+                limit=args.limit,
+                lazy_metrics=_parse_lazy_metrics(),
+            )
+        else:
+            with GrafanaClient() as managed_client:
+                report = run_audit_blind_alert_rules(
+                    managed_client,
+                    folder=args.folder,
+                    limit=args.limit,
+                    lazy_metrics=_parse_lazy_metrics(),
+                )
+        print(json.dumps(report, indent=2))
+        if args.fail_on_orphaned and report["summary"]["orphaned_or_unverified"] > 0:
+            return 1
+        return 0
+
     mcp.run(transport="stdio")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

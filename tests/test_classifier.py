@@ -1,7 +1,9 @@
 """Offline unit tests for the PromQL/LogQL blind-alert classifier."""
 
 from grafana_blind_alerts_mcp.classifier import (
+    LabelMatcher,
     classify_blind_expression,
+    evaluate_rule_status,
     extract_base_selectors,
     extract_loki_selectors,
     is_rule_blind,
@@ -18,7 +20,12 @@ LIVE_SERIES = {
     'count({__name__="node_systemd_unit_state",instance="app-01"})': 10,
     'count({__name__="pipeline_processed_events",job="ingest"})': 6,
     'count({job="ingest"})': 6,
+    'count({job="a!=b"})': 2,
     'count({__name__="upload_success",job="ingest"})': 1,
+    'count({__name__=~"node_hwmon_temp_.*",instance="app-01"})': 4,
+    'count({__name__="vector_events_total",job="ingest"})': 5,
+    'count({__name__="app_req",instance="a\\"b"})': 2,
+    'count({__name__="app_req",host=~"web\\\\d+"})': 2,
 }
 
 LOKI_LIVE_STREAMS = {
@@ -103,7 +110,6 @@ def test_label_replace_strings_ignored():
 
 
 def test_address_labels_preserved_while_state_filter_stripped():
-    # Live host + state filter => zero_by_design
     assert (
         classify_blind_expression(
             'node_systemd_unit_state{instance="app-01",state="failed"} == 1',
@@ -111,7 +117,6 @@ def test_address_labels_preserved_while_state_filter_stripped():
         )
         == "zero_by_design"
     )
-    # Dead host + state filter => orphaned_or_unverified
     assert (
         classify_blind_expression(
             'node_systemd_unit_state{instance="retired-09",state="failed"} == 1',
@@ -119,7 +124,6 @@ def test_address_labels_preserved_while_state_filter_stripped():
         )
         == "orphaned_or_unverified"
     )
-    # Dead job + live metric => orphaned_or_unverified
     assert (
         classify_blind_expression('up{job="no_such_job"} == 0', fake_prom)
         == "orphaned_or_unverified"
@@ -146,7 +150,6 @@ def test_lazy_counter_with_dead_job_is_caught():
 
 
 def test_composite_rule_with_or_vector_zero_or_unless():
-    # Even when Prometheus returns series_count > 0 due to `or vector(0)`, dead branch must be flagged
     expr_or = "sum(rate(dead_worker_errors[5m])) or vector(0)"
     assert (
         is_rule_blind(expr_or, 1, fake_prom, datasource_type="prometheus") is True
@@ -158,8 +161,10 @@ def test_composite_rule_with_or_vector_zero_or_unless():
         is True
     )
 
-    # Firing absent() on live target isn't treated as blind when absent() fired
-    assert strip_absent_calls("absent(up{job='missing'}) or vector(1)").strip() == "or vector(1)"
+    assert (
+        strip_absent_calls("absent(up{job='missing'}) or vector(1)").strip()
+        == "or vector(1)"
+    )
 
 
 def test_loki_selectors_and_classification():
@@ -177,6 +182,147 @@ def test_loki_selectors_and_classification():
     assert (
         classify_blind_expression(
             dead_logql, fake_prom, loki_probe=fake_loki, datasource_type="loki"
+        )
+        == "orphaned_or_unverified"
+    )
+
+
+def test_strip_absent_calls_skips_string_literals():
+    expr = 'up{msg="absent(foo)"} > 0'
+    assert strip_absent_calls(expr) == expr
+
+    expr_nested = 'absent(up{msg="a)b"}) or vector(0)'
+    assert strip_absent_calls(expr_nested).strip() == "or vector(0)"
+
+
+def test_vector_metric_name_and_string_literal_not_mistaken_for_vector_call():
+    calls: list[str] = []
+
+    def tracking_prom(query: str) -> int:
+        calls.append(query)
+        return fake_prom(query)
+
+    # Metric name contains substring "vector", and string literal contains "vector(0)".
+    status_name = evaluate_rule_status(
+        'vector_events_total{job="ingest"} > 0',
+        1,
+        tracking_prom,
+        datasource_type="prometheus",
+    )
+    status_lit = evaluate_rule_status(
+        'up{msg="vector(0)"} > 0',
+        1,
+        tracking_prom,
+        datasource_type="prometheus",
+    )
+    assert status_name == "healthy"
+    assert status_lit == "healthy"
+    assert calls == []
+
+
+def test_matcher_value_with_neg_chars_and_escaping():
+    # Positive matcher whose value contains "!=" must still be treated as positive.
+    assert (
+        classify_blind_expression(
+            'lazy_err_total{job="a!=b"} > 0',
+            fake_prom,
+            lazy_metrics=("lazy_err_total",),
+        )
+        == "zero_by_design"
+    )
+
+    # Escaped double quotes and raw backtick regexes round-trip into valid PromQL.
+    assert (
+        classify_blind_expression(
+            'app_req{instance="a\\"b",state="failed"} > 0',
+            fake_prom,
+        )
+        == "zero_by_design"
+    )
+    assert (
+        classify_blind_expression(
+            r'app_req{host=~`web\d+`,status="err"} > 0',
+            fake_prom,
+        )
+        == "zero_by_design"
+    )
+
+
+def test_wildcard_name_matcher_uses_structured_field():
+    selectors = extract_base_selectors(
+        '{__name__=~"node_hwmon_temp_.*", instance="app-01"} > 80'
+    )
+    assert len(selectors) == 1
+    sel = next(iter(selectors))
+    assert sel.metric == ""
+    assert sel.name_matcher == LabelMatcher("__name__", "=~", "node_hwmon_temp_.*")
+    assert sel.to_probe_query() == 'count({__name__=~"node_hwmon_temp_.*",instance="app-01"})'
+    assert (
+        classify_blind_expression(
+            '{__name__=~"node_hwmon_temp_.*", instance="app-01"} > 80',
+            fake_prom,
+        )
+        == "zero_by_design"
+    )
+
+
+def test_evaluate_rule_status_and_is_rule_blind_consistent_contract():
+    # Healthy zero_by_design rule at n == 0 is NOT blind.
+    assert (
+        evaluate_rule_status(
+            'node_hwmon_temp_celsius{chip=~"x"} > 80',
+            0,
+            fake_prom,
+            datasource_type="prometheus",
+        )
+        == "zero_by_design"
+    )
+    assert (
+        is_rule_blind(
+            'node_hwmon_temp_celsius{chip=~"x"} > 80',
+            0,
+            fake_prom,
+            datasource_type="prometheus",
+        )
+        is False
+    )
+
+    # Dead metric at n == 0 IS blind.
+    assert (
+        evaluate_rule_status(
+            "legacy_queue_depth > 0",
+            0,
+            fake_prom,
+            datasource_type="prometheus",
+        )
+        == "orphaned_or_unverified"
+    )
+    assert (
+        is_rule_blind(
+            "legacy_queue_depth > 0",
+            0,
+            fake_prom,
+            datasource_type="prometheus",
+        )
+        is True
+    )
+
+    # Firing absent() guard at n == 1 is healthy, while dead branch next to absent() is blind.
+    assert (
+        evaluate_rule_status(
+            "absent(dead_a) or absent(dead_b)",
+            1,
+            fake_prom,
+            datasource_type="prometheus",
+        )
+        == "healthy"
+    )
+    assert (
+        evaluate_rule_status(
+            'absent(up{job="prometheus"}) or (up{job="no_such_job"} == 0)',
+            1,
+            fake_prom,
+            datasource_type="prometheus",
         )
         == "orphaned_or_unverified"
     )
