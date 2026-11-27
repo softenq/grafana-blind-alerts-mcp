@@ -154,13 +154,16 @@ class GrafanaClient:
                 pass
 
         if uid not in self._ds_types:
-            if not _DATASOURCE_UID_RE.fullmatch(uid):
-                raise ValueError(f"Invalid Grafana datasource UID: {uid!r}")
             try:
                 uid_enc = quote(uid, safe="")
                 resp = self._client.get(f"/api/datasources/uid/{uid_enc}")
                 if resp.status_code == 200:
-                    ds_type = str(resp.json().get("type", "")).lower()
+                    payload = resp.json()
+                    ds_type = (
+                        str(payload.get("type", "")).lower()
+                        if isinstance(payload, dict)
+                        else ""
+                    )
                     self._ds_types[uid] = ds_type or None
                 else:
                     self._ds_types[uid] = None
@@ -182,13 +185,17 @@ class GrafanaClient:
         except (httpx.HTTPError, ValueError) as exc:
             return None, str(exc)[:120]
 
+        if not isinstance(payload, dict):
+            return None, "unexpected non-object JSON payload"
         if payload.get("status") != "success":
             return None, str(payload.get("error", "query failed"))[:120]
-        data = payload.get("data", {})
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return 0, ""
         result_type = data.get("resultType")
         if result_type is not None and result_type != "vector":
             return 0, ""
-        results = data.get("result", [])
+        results = data.get("result")
         if not isinstance(results, list):
             return 0, ""
         if results and not isinstance(results[0], dict):
@@ -216,6 +223,11 @@ class GrafanaClient:
         except (httpx.HTTPError, ValueError) as exc:
             return None, str(exc)[:120]
 
+        if not isinstance(payload, dict):
+            return None, "unexpected non-object JSON payload"
         if payload.get("status") != "success":
             return None, str(payload.get("error", "loki series failed"))[:120]
-        return len(payload.get("data", [])), ""
+        data = payload.get("data")
+        if not isinstance(data, list):
+            return 0, ""
+        return len(data), ""

@@ -128,6 +128,7 @@ _CASE_INSENSITIVE_KEYWORDS = frozenset(
         "and",
         "or",
         "unless",
+        "atan2",
         "by",
         "without",
         "on",
@@ -503,7 +504,9 @@ def extract_base_selectors(
         name_matchers = [m for m in all_matchers if m.key == "__name__"]
 
         if name_matchers:
-            for nm in name_matchers:
+            pos_name_matchers = [m for m in name_matchers if not m.is_negative]
+            active_name_matchers = pos_name_matchers or name_matchers
+            for nm in active_name_matchers:
                 exact_names = _extract_exact_metric_names(nm)
                 if exact_names:
                     for part in exact_names:
@@ -548,6 +551,10 @@ def strip_absent_calls(expr: str) -> str:
             str_match = _STRING_LITERAL_RE.match(expr, idx)
             if str_match:
                 idx = str_match.end()
+                continue
+            if expr[idx] == "#":
+                nl = expr.find("\n", idx)
+                idx = len(expr) if nl == -1 else nl + 1
                 continue
             if expr[idx] == "(":
                 depth += 1

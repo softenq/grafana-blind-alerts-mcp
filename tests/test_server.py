@@ -659,3 +659,77 @@ def test_cli_fail_closed_on_stage1_datasource_errors(capsys):
         rc3 = main(["--audit"], client=client)
         assert rc3 == 0
         capsys.readouterr()
+
+
+def test_null_data_and_non_dict_json_responses_do_not_crash():
+    """Proxy responses with data=null or non-dict JSON must return tuples, not raise TypeError."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/datasources/proxy/uid/prom-null/api/v1/query":
+            return httpx.Response(200, json={"status": "success", "data": None})
+        if path == "/api/datasources/proxy/uid/prom-list/api/v1/query":
+            return httpx.Response(200, json=[])
+        if path == "/api/datasources/proxy/uid/loki-null/loki/api/v1/series":
+            return httpx.Response(200, json={"status": "success", "data": None})
+        if path == "/api/datasources/proxy/uid/loki-list/loki/api/v1/series":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        assert client.prom_query_count("prom-null", "up") == (0, "")
+        cnt_p, err_p = client.prom_query_count("prom-list", "up")
+        assert cnt_p is None and "non-object" in err_p
+
+        assert client.loki_series_count("loki-null", '{host="a"}') == (0, "")
+        cnt_l, err_l = client.loki_series_count("loki-list", '{host="a"}')
+        assert cnt_l is None and "non-object" in err_l
+
+
+def test_list_alert_rules_tolerates_malformed_uid_and_classify_rejects_it():
+    """run_list_alert_rules must not crash on one bad UID; classify must validate UID upfront."""
+    ruler_payload = {
+        "Infra": [
+            {
+                "name": "g",
+                "rules": [
+                    {
+                        "grafana_alert": {
+                            "uid": "r-bad",
+                            "title": "Bad UID Rule",
+                            "namespace_uid": "infra",
+                            "is_paused": False,
+                            "data": [{"datasourceUid": "../admin", "model": {"expr": "up == 0"}}],
+                        }
+                    }
+                ],
+            }
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/ruler/grafana/api/v1/rules":
+            return httpx.Response(200, json=ruler_payload)
+        return httpx.Response(404)
+
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        listed = run_list_alert_rules(client)
+        assert len(listed) == 1
+        assert listed[0]["uid"] == "r-bad"
+        assert listed[0]["datasource_type"] is None
+
+        with pytest.raises(ValueError, match="Invalid Grafana datasource UID"):
+            run_classify_zero_series_rule(
+                client,
+                expr="vector(0) > 1",
+                datasource_uid="../admin",
+                datasource_type="prometheus",
+            )

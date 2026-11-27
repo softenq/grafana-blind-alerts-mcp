@@ -544,3 +544,26 @@ def test_partial_anchor_name_regex_preserved_as_name_matcher():
     grouped = extract_base_selectors('{__name__=~"^(?:up|node_hwmon_temp_celsius)$"} > 0')
     assert {s.metric for s in grouped} == {"up", "node_hwmon_temp_celsius"}
     assert all(s.name_matcher is None for s in grouped)
+
+
+def test_multiple_name_matchers_positive_and_negative_not_false_blind():
+    # Positive + negative __name__ matchers must not emit a standalone invalid !~ probe.
+    expr = '{__name__=~"node_hwmon_temp_.*", __name__!~"node_hwmon_temp_bad", instance="app-01"} > 80'
+    selectors = extract_base_selectors(expr)
+    assert len(selectors) == 1
+    sel = next(iter(selectors))
+    assert sel.name_matcher == LabelMatcher("__name__", "=~", "node_hwmon_temp_.*")
+    assert classify_blind_expression(expr, fake_prom) == "zero_by_design"
+
+
+def test_strip_absent_calls_skips_comments_with_parens():
+    expr = "absent(\n  # comment with closing )\n  dead_metric\n) or live_metric"
+    stripped = strip_absent_calls(expr)
+    assert "dead_metric" not in stripped
+    assert stripped.strip() == "or live_metric"
+
+
+def test_uppercase_atan2_operator_not_extracted_as_metric():
+    expr = 'up{job="prometheus"} ATAN2 1 > 0'
+    assert {b.metric for b in extract_base_selectors(expr)} == {"up"}
+    assert classify_blind_expression(expr, fake_prom) == "zero_by_design"

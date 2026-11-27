@@ -18,7 +18,7 @@ from .classifier import (
     extract_loki_selectors,
     is_loki_expr,
 )
-from .grafana_client import GrafanaClient
+from .grafana_client import GrafanaClient, _validate_datasource_uid
 
 mcp = FastMCP("grafana-blind-alerts")
 
@@ -90,7 +90,13 @@ def run_list_alert_rules(
         if not _matches_folder(rule, folder):
             continue
         expr, ds_uid, ds_hint = _extract_primary_query(rule)
-        ds_type = client.get_datasource_type(ds_uid, hint_type=ds_hint) if ds_uid else None
+        if ds_uid:
+            try:
+                ds_type = client.get_datasource_type(ds_uid, hint_type=ds_hint)
+            except ValueError:
+                ds_type = None
+        else:
+            ds_type = None
         out.append(
             {
                 "uid": rule.get("uid"),
@@ -250,6 +256,7 @@ def run_classify_zero_series_rule(
     lazy_metrics: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Classify a single PromQL/LogQL expression by probing underlying series."""
+    _validate_datasource_uid(datasource_uid)
     ds_type = datasource_type or client.get_datasource_type(datasource_uid)
     prom_probe, loki_probe, _ = _make_probes(client, datasource_uid)
 
