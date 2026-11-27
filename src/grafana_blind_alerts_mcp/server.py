@@ -6,7 +6,8 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
@@ -107,10 +108,13 @@ def run_list_alert_rules(
 def run_audit_blind_alert_rules(
     client: GrafanaClient,
     folder: str | None = None,
-    limit: int = 200,
+    limit: int = 0,
     lazy_metrics: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """Audit Grafana alert rules for silent zero-series blindness."""
+    """Audit Grafana alert rules for silent zero-series blindness.
+
+    When ``limit <= 0`` (default), all rules matching ``folder`` are audited.
+    """
     rules = client.list_alert_rules()
     orphaned: list[dict[str, Any]] = []
     zero_by_design: list[dict[str, Any]] = []
@@ -118,7 +122,10 @@ def run_audit_blind_alert_rules(
     paused: list[str] = []
     healthy = 0
 
-    filtered_rules = [r for r in rules if _matches_folder(r, folder)][:limit]
+    matching_rules = [r for r in rules if _matches_folder(r, folder)]
+    total_rules = len(matching_rules)
+    filtered_rules = matching_rules[:limit] if limit > 0 else matching_rules
+    truncated = len(filtered_rules) < total_rules
     probes_by_ds: dict[
         str, tuple[Callable[[str], int], Callable[[str], int], dict[str, int]]
     ] = {}
@@ -133,7 +140,20 @@ def run_audit_blind_alert_rules(
         if not expr or not ds_uid:
             continue
 
-        ds_type = client.get_datasource_type(ds_uid, hint_type=ds_hint)
+        try:
+            ds_type = client.get_datasource_type(ds_uid, hint_type=ds_hint)
+        except ValueError as exc:
+            errors.append(
+                {
+                    "uid": rule.get("uid"),
+                    "title": title,
+                    "datasource_uid": ds_uid,
+                    "error": str(exc)[:120],
+                    "expr": expr,
+                }
+            )
+            continue
+
         if ds_uid not in probes_by_ds:
             probes_by_ds[ds_uid] = _make_probes(client, ds_uid)
         prom_probe, loki_probe, loki_cache = probes_by_ds[ds_uid]
@@ -204,6 +224,9 @@ def run_audit_blind_alert_rules(
                 orphaned.append(entry)
 
     return {
+        "total_rules": total_rules,
+        "audited_rules": len(filtered_rules),
+        "truncated": truncated,
         "summary": {
             "healthy": healthy,
             "blind_total": len(orphaned) + len(zero_by_design),
@@ -279,7 +302,7 @@ def list_grafana_alert_rules(folder: str | None = None) -> str:
 
 
 @mcp.tool()
-def audit_blind_alert_rules(folder: str | None = None, limit: int = 200) -> str:
+def audit_blind_alert_rules(folder: str | None = None, limit: int = 0) -> str:
     """Audit Grafana alert rules to find broken zero-series (blind) rules.
 
     Separates rules that are intentionally silent (`zero_by_design`, e.g.
@@ -288,7 +311,7 @@ def audit_blind_alert_rules(folder: str | None = None, limit: int = 200) -> str:
 
     Args:
         folder: Optional case-insensitive substring to filter by folderUID or folder name.
-        limit: Maximum number of rules to inspect (default 200).
+        limit: Maximum number of rules to inspect (0 means all matching rules).
     """
     with GrafanaClient() as client:
         report = run_audit_blind_alert_rules(
@@ -337,13 +360,21 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--limit",
         type=int,
-        default=200,
-        help="Maximum number of rules to inspect (default: 200, used with --audit).",
+        default=0,
+        help="Maximum number of rules to inspect (0 = all matching rules, used with --audit).",
     )
     parser.add_argument(
         "--fail-on-orphaned",
         action="store_true",
-        help="Exit with status 1 if any orphaned_or_unverified rules are found (used with --audit).",
+        help=(
+            "Exit with status 1 if any orphaned_or_unverified rules or datasource query "
+            "errors occur (used with --audit)."
+        ),
+    )
+    parser.add_argument(
+        "--fail-on-errors",
+        action="store_true",
+        help="Exit with status 1 if any datasource query errors occur (used with --audit).",
     )
     return parser
 
@@ -367,8 +398,19 @@ def main(argv: Sequence[str] | None = None, client: GrafanaClient | None = None)
                     limit=args.limit,
                     lazy_metrics=_parse_lazy_metrics(),
                 )
+        if report["truncated"]:
+            print(
+                f"Warning: audited {report['audited_rules']} of {report['total_rules']} "
+                f"matching rules (truncated by --limit {args.limit})",
+                file=sys.stderr,
+            )
         print(json.dumps(report, indent=2))
-        if args.fail_on_orphaned and report["summary"]["orphaned_or_unverified"] > 0:
+        if args.fail_on_orphaned and (
+            report["summary"]["orphaned_or_unverified"] > 0
+            or report["summary"]["errors"] > 0
+        ):
+            return 1
+        if args.fail_on_errors and report["summary"]["errors"] > 0:
             return 1
         return 0
 

@@ -25,8 +25,8 @@ This tool probes each rule's bound datasource through Grafana's proxy API and cl
 
 Requirements: Python `>=3.10` and a read-only Grafana Service Account token:
 
-- **Grafana OSS `Viewer`** (`alert.rules:read` + `datasources:query`) is sufficient for the primary Ruler API (`/api/ruler/grafana/api/v1/rules`) and datasource proxy queries.
-- **Fallback endpoint** (`/api/v1/provisioning/alert-rules`) is only called if the Ruler endpoint returns `403`/`404`; in Grafana OSS it requires `Admin` (or `alert.provisioning:read` when fine-grained RBAC is enabled).
+- **Grafana OSS `Viewer`** (`alert.rules:read` + `datasources:query`) is sufficient for the primary Ruler API (`/api/ruler/grafana/api/v1/rules`) and datasource proxy queries. Note that `Viewer` only sees alert rules in folders where the token has `folders:read`.
+- **Fallback endpoint** (`/api/v1/provisioning/alert-rules`) is only called if the Ruler endpoint returns `403`/`404`. Depending on Grafana version and RBAC configuration, this endpoint may return `403` for `Viewer` and require `alert.provisioning:read` (or `Admin`).
 - The server never mutates rules and never calls `/api/v1/eval` (which requires `Editor`/`Admin`).
 
 ### Deterministic CLI / CI Mode (No LLM Required)
@@ -36,8 +36,13 @@ For CI/CD gates, cron jobs, or closed perimeters, run the underlying auditor dir
 ```bash
 export GRAFANA_URL="https://grafana.example.com"
 export GRAFANA_TOKEN="your_readonly_viewer_token"
-uvx grafana-blind-alerts-mcp --audit --fail-on-orphaned
+uvx --from git+https://github.com/softenq/grafana-blind-alerts-mcp@v0.1.0 \
+  grafana-blind-alerts-mcp --audit --fail-on-orphaned
 ```
+
+By default `--audit` inspects all matching rules (`--limit 0`). Pass `--limit N` to cap the audit; truncated runs set `"truncated": true` in JSON output and print a warning to `stderr`. Passing `--fail-on-orphaned` exits with status `1` if any `orphaned_or_unverified` rules **or** Stage 1 datasource query errors occur (use `--fail-on-errors` to fail only on datasource errors).
+
+For local development or air-gapped environments, install from a local clone (`pip install -e .` or `uv run grafana-blind-alerts-mcp --audit --fail-on-orphaned`).
 
 ### MCP Server Mode (Claude Desktop / Cursor / Claude Code)
 
@@ -46,7 +51,11 @@ uvx grafana-blind-alerts-mcp --audit --fail-on-orphaned
   "mcpServers": {
     "grafana-blind-alerts": {
       "command": "uvx",
-      "args": ["grafana-blind-alerts-mcp"],
+      "args": [
+        "--from",
+        "git+https://github.com/softenq/grafana-blind-alerts-mcp@v0.1.0",
+        "grafana-blind-alerts-mcp"
+      ],
       "env": {
         "GRAFANA_URL": "https://grafana.example.com",
         "GRAFANA_TOKEN": "your_readonly_viewer_token"

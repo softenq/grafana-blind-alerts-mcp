@@ -9,8 +9,9 @@ or Loki stream does not exist (``orphaned_or_unverified``).
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
-from typing import Callable, Iterable, Literal
+from typing import Literal
 
 RuleStatus = Literal["healthy", "zero_by_design", "orphaned_or_unverified"]
 BlindClassification = Literal["zero_by_design", "orphaned_or_unverified"]
@@ -180,33 +181,133 @@ _METRIC_NAME_RE = re.compile(r"[a-zA-Z_:][a-zA-Z0-9_:]*")
 _BARE_NAME_RE = re.compile(
     r"(?<![a-zA-Z0-9_:])([a-zA-Z_:][a-zA-Z0-9_:]*)(?![a-zA-Z0-9_:])(?!\s*\()"
 )
-_STRING_LITERAL_PATTERN = r'(?:"(?:\\.|[^"])*"|\'(?:\\.|[^\'])*\'|`[^`]*`)'
+_STRING_LITERAL_PATTERN = r'(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`)'
 _SINGLE_MATCHER_PATTERN = (
     r"[a-zA-Z_][a-zA-Z0-9_]*\s*(?:=~|!~|!=|=)\s*" + _STRING_LITERAL_PATTERN
 )
+_NONEMPTY_MATCHERS_PATTERN = (
+    _SINGLE_MATCHER_PATTERN
+    + r"(?:\s*,\s*"
+    + _SINGLE_MATCHER_PATTERN
+    + r")*(?:\s*,)?"
+)
 _MATCHER_RE = re.compile(
-    r'([a-zA-Z_][a-zA-Z0-9_]*)\s*(=~|!~|!=|=)\s*(?:"((?:\\.|[^"])*)"|\'((?:\\.|[^\'])*)\'|`([^`]*)`)'
+    r'([a-zA-Z_][a-zA-Z0-9_]*)\s*(=~|!~|!=|=)\s*'
+    r'(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`([^`]*)`)'
 )
 _EXPRESSION_TOKEN_RE = re.compile(
     r"(?P<str>" + _STRING_LITERAL_PATTERN + r")"
     r"|(?P<msel>(?<![a-zA-Z0-9_:\"'`])(?P<mname>[a-zA-Z_:][a-zA-Z0-9_:]*)\s*"
-    r"(?P<sel1>\{\s*(?:" + _SINGLE_MATCHER_PATTERN + r"\s*,?\s*)*\}))"
-    r"|(?P<bsel>\{\s*(?:" + _SINGLE_MATCHER_PATTERN + r"\s*,?\s*)+\})"
+    r"(?P<sel1>\{\s*(?:" + _NONEMPTY_MATCHERS_PATTERN + r"\s*)?\}))"
+    r"|(?P<bsel>\{\s*" + _NONEMPTY_MATCHERS_PATTERN + r"\s*\})"
 )
 _GROUPING_CLAUSE_RE = re.compile(
-    r"\b(?:by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)"
+    r"\b(?:by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)",
+    re.IGNORECASE,
 )
 _STRING_LITERAL_RE = re.compile(_STRING_LITERAL_PATTERN)
+_COMMENT_OR_STRING_RE = re.compile(
+    r"(?P<str>" + _STRING_LITERAL_PATTERN + r")|(?P<comment>#[^\n]*)"
+)
 _LOGQL_TAIL_RE = re.compile(
     r"^\s*(?:\[\s*[0-9]+|(?:\|=|!=|\|~|!~)\s*"
     + _STRING_LITERAL_PATTERN
     + r"|\|\s*(?:json|logfmt|regexp|pattern|unwrap|line_format|label_format|decolorize|drop|keep)\b)"
 )
 _ABSENT_OR_STRING_RE = re.compile(
-    r"(?P<str>" + _STRING_LITERAL_PATTERN + r")|(?P<absent>\babsent(?:_over_time)?\s*\()"
+    r"(?P<str>"
+    + _STRING_LITERAL_PATTERN
+    + r")|(?P<comment>#[^\n]*)|(?P<absent>\babsent(?:_over_time)?\s*\()"
 )
 _VECTOR_CALL_RE = re.compile(r"\bvector\s*\(")
 _UNESCAPE_RE = re.compile(r"\\(.)")
+
+
+def strip_comments(expr: str) -> str:
+    """Strip PromQL/LogQL ``# ...`` line comments outside quoted strings."""
+    return _COMMENT_OR_STRING_RE.sub(
+        lambda m: m.group("str") if m.lastgroup == "str" else "",
+        expr,
+    )
+
+
+def _matches_empty_string(matcher: LabelMatcher) -> bool:
+    """Return True when a PromQL label matcher can match an empty label value."""
+    if matcher.op == "=":
+        return matcher.value == ""
+    if matcher.op == "!=":
+        return matcher.value != ""
+    if matcher.op == "=~":
+        try:
+            return re.fullmatch(matcher.value, "") is not None
+        except re.error:
+            return False
+    if matcher.op == "!~":
+        try:
+            return re.fullmatch(matcher.value, "") is None
+        except re.error:
+            return True
+    return True
+
+
+def _extract_exact_metric_names(nm: LabelMatcher) -> list[str] | None:
+    """Extract exact metric names from ``__name__`` if exact or pure alternation.
+
+    Returns ``None`` when ``nm`` uses regex operators, partial anchors (such as
+    ``^foo|bar$``), or negation, so the matcher is preserved verbatim.
+    """
+    if nm.is_negative or not nm.value:
+        return None
+    if nm.op == "=":
+        if (
+            _METRIC_NAME_RE.fullmatch(nm.value)
+            and not _is_promql_keyword(nm.value)
+            and not nm.value.isdigit()
+        ):
+            return [nm.value]
+        return None
+    if nm.op != "=~":
+        return None
+
+    pattern = nm.value
+    if pattern.startswith("^") and pattern.endswith("$"):
+        inner = pattern[1:-1]
+        depth = 0
+        for ch in inner:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "|" and depth == 0:
+                return None
+        pattern = inner
+    elif "^" in pattern or "$" in pattern:
+        return None
+
+    while pattern.startswith("(") and pattern.endswith(")"):
+        depth = 0
+        wraps_whole = True
+        for idx, ch in enumerate(pattern):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(pattern) - 1:
+                    wraps_whole = False
+                    break
+        if not wraps_whole or depth != 0:
+            break
+        pattern = pattern[3:-1] if pattern.startswith("(?:") else pattern[1:-1]
+
+    parts = pattern.split("|")
+    if all(
+        _METRIC_NAME_RE.fullmatch(part)
+        and not _is_promql_keyword(part)
+        and not part.isdigit()
+        for part in parts
+    ):
+        return parts
+    return None
 
 
 def _unescape_quoted(raw: str, quote_char: str) -> str:
@@ -267,22 +368,30 @@ class BaseSelector:
         inner = ",".join(m.format_promql() for m in parts)
         return f"count({{{inner}}})"
 
-    def effective_probe_query(self, lazy_metrics: Iterable[str] = ()) -> str | None:
+    def effective_probe_query(self, lazy_metrics: Collection[str] = ()) -> str | None:
         """Return the exact PromQL probe query used by ``selector_has_series``.
 
-        Returns ``None`` when a lazy metric has no positive address matchers (exempt
-        from probing), or ``""`` when the selector has nothing to probe (fail-closed).
+        Returns ``None`` when a lazy metric has no positive non-empty address
+        matchers (exempt from probing), or ``""`` when the selector cannot form
+        a valid Prometheus selector with at least one non-empty matcher
+        (fail-closed without issuing a guaranteed HTTP 400).
         """
-        lazy_set = set(lazy_metrics)
-        if self.metric and self.metric in lazy_set:
+        if self.metric and self.metric in lazy_metrics:
             pos_addr = [m for m in self.address_matchers if not m.is_negative]
-            if not pos_addr:
+            if not pos_addr or not any(not _matches_empty_string(m) for m in pos_addr):
                 return None
             inner = ",".join(m.format_promql() for m in pos_addr)
             return f"count({{{inner}}})"
-        if not self.metric and self.name_matcher is None and not self.address_matchers:
+        parts: list[LabelMatcher] = []
+        if self.name_matcher is not None:
+            parts.append(self.name_matcher)
+        elif self.metric:
+            parts.append(LabelMatcher("__name__", "=", self.metric))
+        parts.extend(self.address_matchers)
+        if not parts or not any(not _matches_empty_string(m) for m in parts):
             return ""
-        return self.to_probe_query()
+        inner = ",".join(m.format_promql() for m in parts)
+        return f"count({{{inner}}})"
 
 
 def parse_matchers(selector: str) -> list[LabelMatcher]:
@@ -316,6 +425,7 @@ def extract_loki_selectors(
     """Extract base LogQL stream selectors `{...}` excluding state filters."""
     if datasource_type is not None and datasource_type != "loki":
         return set()
+    expr = strip_comments(expr)
     selectors: set[str] = set()
     for match in _EXPRESSION_TOKEN_RE.finditer(expr):
         if match.lastgroup == "str":
@@ -340,7 +450,7 @@ def extract_loki_selectors(
         base = [
             m for m in all_matchers if m.key not in STATE_FILTER_LABELS
         ] or all_matchers
-        selectors.add("{%s}" % ",".join(m.format_promql() for m in base))
+        selectors.add("{" + ",".join(m.format_promql() for m in base) + "}")
     return selectors
 
 
@@ -357,6 +467,7 @@ def extract_base_selectors(
     """Extract base PromQL metric+address selectors from an expression."""
     if is_loki_expr(expr, datasource_type):
         return set()
+    expr = strip_comments(expr)
     results: set[BaseSelector] = set()
     non_selector_parts: list[str] = []
     prev = 0
@@ -393,19 +504,9 @@ def extract_base_selectors(
 
         if name_matchers:
             for nm in name_matchers:
-                parts = [
-                    re.sub(r"\(\?:", "(", part).strip("^$() ")
-                    for part in nm.value.split("|")
-                ]
-                valid = [
-                    part
-                    for part in parts
-                    if _METRIC_NAME_RE.fullmatch(part)
-                    and not _is_promql_keyword(part)
-                    and not part.isdigit()
-                ]
-                if valid and len(valid) == len(parts) and not nm.is_negative:
-                    for part in valid:
+                exact_names = _extract_exact_metric_names(nm)
+                if exact_names:
+                    for part in exact_names:
                         results.add(BaseSelector(metric=part, address_matchers=addr))
                 elif nm.value:
                     results.add(
@@ -431,11 +532,11 @@ def extract_base_selectors(
 
 
 def strip_absent_calls(expr: str) -> str:
-    """Remove `absent(...)` and `absent_over_time(...)` calls while skipping string literals."""
+    """Remove `absent(...)` and `absent_over_time(...)` calls while skipping strings and comments."""
     parts: list[str] = []
     pos = 0
     while match := _ABSENT_OR_STRING_RE.search(expr, pos):
-        if match.lastgroup == "str":
+        if match.lastgroup in ("str", "comment"):
             parts.append(expr[pos : match.end()])
             pos = match.end()
             continue
@@ -461,7 +562,7 @@ def strip_absent_calls(expr: str) -> str:
 def selector_has_series(
     selector: BaseSelector,
     prom_probe: Callable[[str], int],
-    lazy_metrics: Iterable[str] = (),
+    lazy_metrics: Collection[str] = (),
 ) -> bool:
     """Check whether a base selector or target host exists in Prometheus."""
     query = selector.effective_probe_query(lazy_metrics)
@@ -485,6 +586,9 @@ def classify_blind_expression(
     metric/selector classify as ``orphaned_or_unverified``.
     Every referenced base selector/stream must have live series (`all`, not `any`).
     """
+    expr = strip_comments(expr)
+    lazy_set = frozenset(lazy_metrics)
+
     if is_loki_expr(expr, datasource_type):
         if loki_probe is None:
             return "orphaned_or_unverified"
@@ -502,14 +606,14 @@ def classify_blind_expression(
         return "orphaned_or_unverified"
     return (
         "zero_by_design"
-        if all(selector_has_series(sel, prom_probe, lazy_metrics) for sel in selectors)
+        if all(selector_has_series(sel, prom_probe, lazy_set) for sel in selectors)
         else "orphaned_or_unverified"
     )
 
 
 def _has_vector_call(expr: str) -> bool:
-    """Return True when expr invokes vector(...) outside string literals."""
-    return bool(_VECTOR_CALL_RE.search(_STRING_LITERAL_RE.sub(" ", expr)))
+    """Return True when expr invokes vector(...) outside string literals and comments."""
+    return bool(_VECTOR_CALL_RE.search(_STRING_LITERAL_RE.sub(" ", strip_comments(expr))))
 
 
 def evaluate_rule_status(
@@ -529,25 +633,18 @@ def evaluate_rule_status(
       - ``"orphaned_or_unverified"``: rule cannot fire because a referenced metric,
         address target, or Loki stream is missing, or the expression failed to parse.
     """
+    expr = strip_comments(expr)
+    lazy_set = frozenset(lazy_metrics)
+
     if is_loki_expr(expr, datasource_type):
         streams = extract_loki_selectors(expr, datasource_type="loki")
-        if series_count == 0:
-            if loki_probe is None or not streams:
-                return "orphaned_or_unverified"
-            return (
-                "zero_by_design"
-                if all(loki_probe(sel) > 0 for sel in streams)
-                else "orphaned_or_unverified"
-            )
-        if len(streams) > 1 or (_has_vector_call(expr) and streams):
-            if loki_probe is None:
-                return "orphaned_or_unverified"
-            return (
-                "healthy"
-                if all(loki_probe(sel) > 0 for sel in streams)
-                else "orphaned_or_unverified"
-            )
-        return "healthy"
+        if loki_probe is None or not streams:
+            return "orphaned_or_unverified"
+        return (
+            "healthy"
+            if all(loki_probe(sel) > 0 for sel in streams)
+            else "orphaned_or_unverified"
+        )
 
     if series_count == 0:
         selectors = extract_base_selectors(expr, datasource_type=datasource_type)
@@ -555,7 +652,7 @@ def evaluate_rule_status(
             return "orphaned_or_unverified"
         return (
             "zero_by_design"
-            if all(selector_has_series(sel, prom_probe, lazy_metrics) for sel in selectors)
+            if all(selector_has_series(sel, prom_probe, lazy_set) for sel in selectors)
             else "orphaned_or_unverified"
         )
 
@@ -567,7 +664,7 @@ def evaluate_rule_status(
     if len(rem_selectors) > 1 or had_absent or _has_vector_call(remainder):
         return (
             "healthy"
-            if all(selector_has_series(sel, prom_probe, lazy_metrics) for sel in rem_selectors)
+            if all(selector_has_series(sel, prom_probe, lazy_set) for sel in rem_selectors)
             else "orphaned_or_unverified"
         )
     return "healthy"

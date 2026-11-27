@@ -10,7 +10,7 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 authors = [
-  { name = "Softenq", email = "contact@softenq.com" }
+  { name = "grafana-blind-alerts-mcp contributors" }
 ]
 keywords = ["mcp", "grafana", "prometheus", "loki", "alerting", "observability", "sre"]
 classifiers = [
@@ -34,7 +34,7 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://www.softenq.com/cases/alerting-blind-rules-audit/"
+Homepage = "https://github.com/softenq/grafana-blind-alerts-mcp"
 Repository = "https://github.com/softenq/grafana-blind-alerts-mcp"
 
 [project.scripts]

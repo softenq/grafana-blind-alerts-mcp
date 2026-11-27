@@ -1,7 +1,9 @@
 """Unit tests for GrafanaClient, MCP audit workflows, and CLI mode using mocked HTTP transport."""
 
 import json
+
 import httpx
+import pytest
 
 from grafana_blind_alerts_mcp.grafana_client import GrafanaClient
 from grafana_blind_alerts_mcp.server import (
@@ -503,3 +505,157 @@ def test_strict_viewer_unresolved_loki_uid_autodetects_logql():
         assert report["orphaned_or_unverified"][0]["datasource_type"] == "loki"
         assert ds_list_calls == 1
         assert loki_calls == 2
+
+
+def test_datasource_uid_path_traversal_rejected():
+    """Invalid datasource UIDs must raise ValueError before any HTTP request is issued."""
+    requested_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        return httpx.Response(200, json={"status": "success", "data": {"result": []}})
+
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        for bad_uid in ("../admin", "foo/bar", "a..b", "uid?x=1", ""):
+            with pytest.raises(ValueError, match="Invalid Grafana datasource UID"):
+                client.prom_query_count(bad_uid, "up")
+            with pytest.raises(ValueError, match="Invalid Grafana datasource UID"):
+                client.loki_series_count(bad_uid, '{host="a"}')
+            with pytest.raises(ValueError, match="Invalid Grafana datasource UID"):
+                client.get_datasource_type(bad_uid)
+    assert requested_paths == []
+
+
+def test_scalar_result_type_does_not_pass_as_healthy():
+    """scalar(dead_metric) returns resultType='scalar' with [ts, 'NaN'] (len 2) and must not be healthy."""
+    rules = [
+        {
+            "uid": "rule-scalar-dead",
+            "title": "Scalar Dead Metric",
+            "folderUID": "apps",
+            "isPaused": False,
+            "data": [
+                {
+                    "datasourceUid": "prom-uid",
+                    "model": {"expr": "scalar(dead_metric)"},
+                }
+            ],
+        }
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/ruler/grafana/api/v1/rules":
+            return httpx.Response(404)
+        if path == "/api/v1/provisioning/alert-rules":
+            return httpx.Response(200, json=rules)
+        if path == "/api/datasources":
+            return httpx.Response(200, json=[{"uid": "prom-uid", "type": "prometheus"}])
+        if path == "/api/datasources/proxy/uid/prom-uid/api/v1/query":
+            q = request.url.params.get("query", "")
+            if q == "scalar(dead_metric)":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "data": {
+                            "resultType": "scalar",
+                            "result": [1700000000, "NaN"],
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {"resultType": "vector", "result": []},
+                },
+            )
+        return httpx.Response(404)
+
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        count, err = client.prom_query_count("prom-uid", "scalar(dead_metric)")
+        assert err == ""
+        assert count == 0
+
+        report = run_audit_blind_alert_rules(client)
+        assert report["summary"]["healthy"] == 0
+        assert report["summary"]["orphaned_or_unverified"] == 1
+        assert report["orphaned_or_unverified"][0]["uid"] == "rule-scalar-dead"
+
+
+def test_cli_limit_default_unlimited_and_truncation_warning(capsys):
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=_mock_ruler_transport(),
+    ) as client:
+        rc_all = main(["--audit"], client=client)
+        assert rc_all == 0
+        captured_all = capsys.readouterr()
+        assert captured_all.err == ""
+        report_all = json.loads(captured_all.out)
+        assert report_all["total_rules"] == 5
+        assert report_all["audited_rules"] == 5
+        assert report_all["truncated"] is False
+
+        rc_trunc = main(["--audit", "--limit", "2"], client=client)
+        assert rc_trunc == 0
+        captured_trunc = capsys.readouterr()
+        assert "truncated by --limit 2" in captured_trunc.err
+        report_trunc = json.loads(captured_trunc.out)
+        assert report_trunc["total_rules"] == 5
+        assert report_trunc["audited_rules"] == 2
+        assert report_trunc["truncated"] is True
+
+
+def test_cli_fail_closed_on_stage1_datasource_errors(capsys):
+    """Stage 1 proxy 403/500 errors must exit 1 under --fail-on-orphaned and --fail-on-errors."""
+    rules = [
+        {
+            "uid": "rule-err",
+            "title": "Forbidden Datasource Rule",
+            "folderUID": "apps",
+            "isPaused": False,
+            "data": [{"datasourceUid": "prom-uid", "model": {"expr": "up == 0"}}],
+        }
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/ruler/grafana/api/v1/rules":
+            return httpx.Response(404)
+        if path == "/api/v1/provisioning/alert-rules":
+            return httpx.Response(200, json=rules)
+        if path == "/api/datasources":
+            return httpx.Response(200, json=[{"uid": "prom-uid", "type": "prometheus"}])
+        if path == "/api/datasources/proxy/uid/prom-uid/api/v1/query":
+            return httpx.Response(403, json={"message": "Forbidden"})
+        return httpx.Response(404)
+
+    with GrafanaClient(
+        base_url="https://grafana.example.com",
+        token="viewer-token",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        rc1 = main(["--audit", "--fail-on-orphaned"], client=client)
+        assert rc1 == 1
+        out1 = json.loads(capsys.readouterr().out)
+        assert out1["summary"]["errors"] == 1
+        assert out1["summary"]["orphaned_or_unverified"] == 0
+
+        rc2 = main(["--audit", "--fail-on-errors"], client=client)
+        assert rc2 == 1
+        capsys.readouterr()
+
+        rc3 = main(["--audit"], client=client)
+        assert rc3 == 0
+        capsys.readouterr()

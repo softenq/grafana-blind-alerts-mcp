@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from typing import Any
 from urllib.parse import quote
 
 import httpx
+
+_DATASOURCE_UID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_datasource_uid(uid: str) -> str:
+    """Validate a Grafana datasource UID before embedding it into a URL path."""
+    if not _DATASOURCE_UID_RE.fullmatch(uid):
+        raise ValueError(f"Invalid Grafana datasource UID: {uid!r}")
+    return uid
 
 
 def _normalize_ruler_rules(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -72,19 +82,20 @@ class GrafanaClient:
     def close(self) -> None:
         self._client.close()
 
-    def __enter__(self) -> "GrafanaClient":
+    def __enter__(self) -> GrafanaClient:  # noqa: PYI034
         return self
 
-    def __exit__(self, *_: Any) -> None:
+    def __exit__(self, *_: object) -> None:
         self.close()
 
     def list_alert_rules(self) -> list[dict[str, Any]]:
         """Fetch Grafana-managed alert rules using read-only Ruler API first.
 
         ``GET /api/ruler/grafana/api/v1/rules`` works with the built-in Grafana OSS
-        ``Viewer`` role (``alert.rules:read``). Falls back to
-        ``GET /api/v1/provisioning/alert-rules`` (requires ``alert.provisioning:read``
-        or ``Admin`` in Grafana OSS) only when the Ruler API returns 403 or 404.
+        ``Viewer`` role (``alert.rules:read``) for folders where the token has
+        ``folders:read``. Falls back to ``GET /api/v1/provisioning/alert-rules``
+        (which may return 403 for ``Viewer`` depending on Grafana version and RBAC
+        configuration) only when the Ruler API returns 403 or 404.
         """
         resp = self._client.get("/api/ruler/grafana/api/v1/rules")
         if resp.status_code == 200:
@@ -116,6 +127,7 @@ class GrafanaClient:
         RBAC lets the classifier fall back to LogQL syntax auto-detection instead of
         silently misrouting Loki rules to Prometheus.
         """
+        _validate_datasource_uid(uid)
         if uid in self._ds_types:
             return self._ds_types[uid]
         if hint_type:
@@ -142,6 +154,8 @@ class GrafanaClient:
                 pass
 
         if uid not in self._ds_types:
+            if not _DATASOURCE_UID_RE.fullmatch(uid):
+                raise ValueError(f"Invalid Grafana datasource UID: {uid!r}")
             try:
                 uid_enc = quote(uid, safe="")
                 resp = self._client.get(f"/api/datasources/uid/{uid_enc}")
@@ -157,7 +171,7 @@ class GrafanaClient:
 
     def prom_query_count(self, datasource_uid: str, expr: str) -> tuple[int | None, str]:
         """Execute an instant PromQL query through Grafana datasource proxy."""
-        uid_enc = quote(datasource_uid, safe="")
+        uid_enc = quote(_validate_datasource_uid(datasource_uid), safe="")
         try:
             resp = self._client.get(
                 f"/api/datasources/proxy/uid/{uid_enc}/api/v1/query",
@@ -170,14 +184,22 @@ class GrafanaClient:
 
         if payload.get("status") != "success":
             return None, str(payload.get("error", "query failed"))[:120]
-        results = payload.get("data", {}).get("result", [])
+        data = payload.get("data", {})
+        result_type = data.get("resultType")
+        if result_type is not None and result_type != "vector":
+            return 0, ""
+        results = data.get("result", [])
+        if not isinstance(results, list):
+            return 0, ""
+        if results and not isinstance(results[0], dict):
+            return 0, ""
         return len(results), ""
 
     def loki_series_count(
         self, datasource_uid: str, selector: str, lookback_hours: int = 24
     ) -> tuple[int | None, str]:
         """Count matching LogQL stream series via Grafana Loki proxy."""
-        uid_enc = quote(datasource_uid, safe="")
+        uid_enc = quote(_validate_datasource_uid(datasource_uid), safe="")
         now_ns = int(time.time() * 1e9)
         start_ns = now_ns - int(lookback_hours * 3600 * 1e9)
         try:
