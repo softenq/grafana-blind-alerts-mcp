@@ -1,6 +1,7 @@
 # grafana-blind-alerts-mcp
 
 [![grafana-blind-alerts-mcp MCP server](https://glama.ai/mcp/servers/@softenq/grafana-blind-alerts-mcp/badge)](https://glama.ai/mcp/servers/@softenq/grafana-blind-alerts-mcp)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/softenq/grafana-blind-alerts-mcp)
 
 Read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server and deterministic CLI that find **blind Grafana alert rules** — rules marked `health=ok` and `state=Normal` whose queries return zero series (or mask a dead metric behind `or vector(0)` / `unless`) and **can never fire during an incident**.
 
